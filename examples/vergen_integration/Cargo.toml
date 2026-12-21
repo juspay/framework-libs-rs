@@ -11,3 +11,6 @@ build_info = { path = "../../crates/build_info", features = ["vergen-gix"] }
 
 [build-dependencies]
 build_info = { path = "../../crates/build_info", features = ["vergen-gix-build"] }
+
+[lints]
+workspace = true
