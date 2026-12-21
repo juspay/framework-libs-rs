@@ -1,3 +1,7 @@
+//! Vergen integration example
+
+#![allow(clippy::print_stdout)]
+
 use build_info::{
     build_date, build_timestamp, cargo_target_triple, git_commit_timestamp, git_describe, git_sha,
     rustc_commit_date, rustc_commit_hash, rustc_semver,
