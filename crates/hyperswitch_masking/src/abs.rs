@@ -1,6 +1,45 @@
 //! Abstract data types.
 
-use crate::Secret;
+use crate::{Secret, StrongSecret, ZeroizableSecret};
+
+/// A secret type that names its masking strategy.
+///
+/// Lets generic code that holds some secret type ask which [`Strategy`](crate::Strategy) masks
+/// it.
+///
+/// # Example
+///
+/// ```
+/// use hyperswitch_masking::{MaskedWith, Secret, StrongSecret, WithType, WithoutType};
+///
+/// fn strategy_name<T: MaskedWith>(_secret: &T) -> &'static str {
+///     std::any::type_name::<T::Strategy>()
+/// }
+///
+/// let pin: Secret<u64, WithoutType> = Secret::new(1234);
+/// assert_eq!(strategy_name(&pin), std::any::type_name::<WithoutType>());
+///
+/// let key: StrongSecret<u64> = StrongSecret::new(5678);
+/// assert_eq!(strategy_name(&key), std::any::type_name::<WithType>());
+/// ```
+pub trait MaskedWith {
+    /// The masking strategy of the secret.
+    type Strategy;
+}
+
+impl<S, I> MaskedWith for Secret<S, I>
+where
+    I: crate::Strategy<S>,
+{
+    type Strategy = I;
+}
+
+impl<S, I> MaskedWith for StrongSecret<S, I>
+where
+    S: ZeroizableSecret,
+{
+    type Strategy = I;
+}
 
 /// Interface to expose a reference to an inner secret
 pub trait PeekInterface<S> {

@@ -34,7 +34,7 @@ pub use zeroize::{self, DefaultIsZeroes, Zeroize as ZeroizableSecret};
 #[cfg(feature = "bytes")]
 pub use self::bytes::SecretBytesMut;
 pub use self::{
-    abs::{ExposeInterface, ExposeOptionInterface, PeekInterface, SwitchStrategy},
+    abs::{ExposeInterface, ExposeOptionInterface, MaskedWith, PeekInterface, SwitchStrategy},
     maskable::{Mask, Maskable},
     secret::Secret,
     strategy::{Strategy, WithType, WithoutType},
