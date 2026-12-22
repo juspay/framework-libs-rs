@@ -43,5 +43,8 @@ pub use self::{
 #[cfg(feature = "serde")]
 pub use self::{
     secret::JsonMaskStrategy,
-    serde::{Deserialize, ErasedMaskSerialize, SerializableSecret, Serialize, masked_serialize},
+    serde::{
+        Deserialize, ErasedMaskSerialize, SecretField, SerializableSecret, Serialize,
+        masked_serialize, serialize_secrets_with,
+    },
 };

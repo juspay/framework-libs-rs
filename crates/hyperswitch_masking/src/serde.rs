@@ -1,5 +1,7 @@
 //! Serde-related.
 
+use std::cell::RefCell;
+
 pub use erased_serde::Serialize as ErasedSerialize;
 pub use serde::{Deserialize, Serialize, Serializer, de};
 use serde_json::{Value, value::Serializer as JsonValueSerializer};
@@ -52,7 +54,7 @@ where
     where
         S: Serializer,
     {
-        pii_serializer::pii_serialize(self, serializer)
+        pii_serializer::pii_serialize(self, std::any::type_name::<I>(), serializer)
     }
 }
 
@@ -78,7 +80,7 @@ where
     where
         S: Serializer,
     {
-        pii_serializer::pii_serialize(self, serializer)
+        pii_serializer::pii_serialize(self, std::any::type_name::<I>(), serializer)
     }
 }
 
@@ -88,8 +90,96 @@ where
 /// for storing the secret to database or sending it over the network requires the secret to be exposed
 /// This method allows to serialize the secret in masked format if needed for logs or other insecure exposures
 pub fn masked_serialize<T: Serialize>(value: &T) -> Result<Value, serde_json::Error> {
+    serialize_secrets_with(value, |secret| {
+        Ok(Value::String(secret.masked().to_owned()))
+    })
+}
+
+/// Serialization with a caller-chosen value in place of each secret.
+///
+/// Serializes `value` to a [`Value`] the way [`masked_serialize`] does, except that `write` is
+/// called for each [`Secret`] and [`StrongSecret`] met, and what it returns is written in place
+/// of that secret. [`masked_serialize`] is this function with a `write` that returns
+/// [`SecretField::masked`].
+///
+/// `write` is told the secret's masking strategy, so secrets can be handled by kind: replacing
+/// some with tokens, redacting others differently, or listing which secrets a payload holds.
+///
+/// `write` can read the real value of every secret through [`SecretField::peek_value`], just as
+/// [`PeekInterface::peek`](crate::PeekInterface::peek) does, and should be reviewed with the
+/// same care.
+///
+/// This function reaches the same secrets as [`masked_serialize`]. A secret held inside another
+/// secret's value is not passed to `write` separately.
+///
+/// # Errors
+///
+/// Returns the first error from serializing `value` or from `write`.
+///
+/// # Example
+///
+/// ```
+/// use std::fmt;
+///
+/// use hyperswitch_masking::{Secret, Strategy, serialize_secrets_with};
+/// use serde::Serialize;
+/// use serde_json::{Value, json};
+///
+/// enum CardNumber {}
+///
+/// impl Strategy<String> for CardNumber {
+///     fn fmt(_: &String, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         f.write_str("**** **** **** ****")
+///     }
+/// }
+///
+/// #[derive(Serialize)]
+/// struct Payment {
+///     amount: u32,
+///     card_number: Secret<String, CardNumber>,
+///     email: Secret<String>,
+/// }
+///
+/// let payment = Payment {
+///     amount: 100,
+///     card_number: Secret::new("4242424242424242".to_string()),
+///     email: Secret::new("john@example.com".to_string()),
+/// };
+///
+/// let mut strategies = Vec::new();
+/// let redacted = serialize_secrets_with(&payment, |secret| {
+///     strategies.push(secret.strategy());
+///     if secret.strategy() == std::any::type_name::<CardNumber>() {
+///         // Keep the last four digits of the real card number.
+///         let number = secret.peek_value()?;
+///         let digits = number.as_str().unwrap_or_default();
+///         let last_four = digits.get(digits.len().saturating_sub(4)..).unwrap_or_default();
+///         Ok(json!(format!("card ending {last_four}")))
+///     } else {
+///         Ok(Value::String(secret.masked().to_string()))
+///     }
+/// })?;
+///
+/// assert_eq!(
+///     redacted,
+///     json!({
+///         "amount": 100,
+///         "card_number": "card ending 4242",
+///         "email": "*** alloc::string::String ***",
+///     })
+/// );
+/// assert_eq!(strategies.len(), 2);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+pub fn serialize_secrets_with<T, F>(value: &T, write: F) -> Result<Value, serde_json::Error>
+where
+    T: Serialize + ?Sized,
+    F: FnMut(SecretField<'_>) -> Result<Value, serde_json::Error>,
+{
+    let write = RefCell::new(write);
     value.serialize(PIISerializer {
         inner: JsonValueSerializer,
+        write: &write,
     })
 }
 
@@ -130,24 +220,33 @@ impl Serialize for dyn ErasedMaskSerialize + '_ + Send {
 }
 
 use pii_serializer::PIISerializer;
+pub use pii_serializer::SecretField;
 
 mod pii_serializer {
-    use std::fmt::Display;
+    use std::{
+        cell::RefCell,
+        fmt::{self, Display},
+    };
 
-    pub(super) fn pii_serialize<
-        V: Serialize,
-        T: std::fmt::Debug + PeekInterface<V>,
-        S: Serializer,
-    >(
+    pub(super) fn pii_serialize<V: Serialize, T: fmt::Debug + PeekInterface<V>, S: Serializer>(
         value: &T,
+        strategy: &'static str,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        // Mask the value if the serializer is of type PIISerializer
-        if std::any::type_name::<S>() == std::any::type_name::<PIISerializer>() {
-            format!("{value:?}").serialize(serializer)
+        // Hand the secret over if the serializer is of type PIISerializer
+        if is_pii_serializer::<S>() {
+            let parts = SecretParts {
+                masked: value,
+                value: value.peek(),
+            };
+            serializer.serialize_newtype_variant(SECRET, 0, strategy, &parts)
         } else {
             value.peek().serialize(serializer)
         }
+    }
+
+    fn is_pii_serializer<S>() -> bool {
+        std::any::type_name::<S>() == std::any::type_name::<PIISerializer<'_>>()
     }
 
     use serde::{Serialize, Serializer};
@@ -155,19 +254,111 @@ mod pii_serializer {
 
     use crate::PeekInterface;
 
-    pub(super) struct PIISerializer {
-        pub inner: JsonValueSerializer,
+    /// Enum name marking a secret on its way to a [`PIISerializer`].
+    const SECRET: &str = "$hyperswitch_masking::private::Secret";
+
+    /// A secret on its way to a [`PIISerializer`].
+    struct SecretParts<'a, V> {
+        masked: &'a dyn fmt::Debug,
+        value: &'a V,
     }
 
-    impl Clone for PIISerializer {
-        fn clone(&self) -> Self {
-            Self {
-                inner: JsonValueSerializer,
+    impl<V: Serialize> Serialize for SecretParts<'_, V> {
+        // Writes the mask to a PIISerializer and the real value to any other serializer.
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if is_pii_serializer::<S>() {
+                serializer.collect_str(&format_args!("{:?}", self.masked))
+            } else {
+                self.value.serialize(serializer)
             }
         }
     }
 
-    impl Serializer for PIISerializer {
+    /// A secret met during [`serialize_secrets_with`](super::serialize_secrets_with).
+    ///
+    /// Its [`Debug`](fmt::Debug) output holds the mask and never the real value.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use hyperswitch_masking::{Secret, SecretField, serialize_secrets_with};
+    /// use serde_json::Value;
+    ///
+    /// fn describe(secret: SecretField<'_>) -> Result<Value, serde_json::Error> {
+    ///     let length = secret.peek_value()?.as_str().map_or(0, str::len);
+    ///     Ok(format!("{} of {length} bytes", secret.masked()).into())
+    /// }
+    ///
+    /// let token: Secret<String> = Secret::new("tok_123".to_string());
+    /// assert_eq!(
+    ///     serialize_secrets_with(&token, describe)?,
+    ///     "*** alloc::string::String *** of 7 bytes"
+    /// );
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[derive(Clone, Copy)]
+    pub struct SecretField<'a> {
+        strategy: &'static str,
+        masked: &'a str,
+        value: &'a dyn Fn() -> Result<Value, serde_json::Error>,
+    }
+
+    impl SecretField<'_> {
+        /// Name of the secret's masking strategy type, as [`std::any::type_name`] gives it.
+        ///
+        /// Tells apart secrets whose strategies write the same mask. The exact text of a type
+        /// name can change between compiler versions, so compare it with
+        /// `std::any::type_name::<YourStrategy>()` and not with a string literal.
+        pub fn strategy(&self) -> &'static str {
+            self.strategy
+        }
+
+        /// The secret as its masking strategy shows it, which is its `Debug` output.
+        pub fn masked(&self) -> &str {
+            self.masked
+        }
+
+        /// The real value of the secret, as JSON.
+        ///
+        /// Exposes the secret just as [`PeekInterface::peek`] does. The value is serialized
+        /// when this is called and not before, with any secrets inside it written as their
+        /// real values.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the value cannot be serialized as JSON.
+        pub fn peek_value(&self) -> Result<Value, serde_json::Error> {
+            (self.value)()
+        }
+    }
+
+    impl fmt::Debug for SecretField<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SecretField")
+                .field("strategy", &self.strategy)
+                .field("masked", &self.masked)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Decides what is written in place of a secret.
+    type WriteSecret<'a> = dyn FnMut(SecretField<'_>) -> Result<Value, serde_json::Error> + 'a;
+
+    pub(super) struct PIISerializer<'a> {
+        pub inner: JsonValueSerializer,
+        pub write: &'a RefCell<WriteSecret<'a>>,
+    }
+
+    impl Clone for PIISerializer<'_> {
+        fn clone(&self) -> Self {
+            Self {
+                inner: JsonValueSerializer,
+                write: self.write,
+            }
+        }
+    }
+
+    impl Serializer for PIISerializer<'_> {
         type Ok = Value;
         type Error = serde_json::Error;
 
@@ -292,7 +483,7 @@ mod pii_serializer {
 
         fn serialize_newtype_variant<T>(
             self,
-            _name: &'static str,
+            name: &'static str,
             _variant_index: u32,
             variant: &'static str,
             value: &T,
@@ -300,6 +491,23 @@ mod pii_serializer {
         where
             T: ?Sized + Serialize,
         {
+            if name == SECRET {
+                // `value` is a `SecretParts` and `variant` the name of its strategy.
+                let Value::String(masked) = value.serialize(self.clone())? else {
+                    return Err(serde::ser::Error::custom("secret mask is not a string"));
+                };
+                let field = SecretField {
+                    strategy: variant,
+                    masked: &masked,
+                    value: &|| value.serialize(JsonValueSerializer),
+                };
+                let mut write = self
+                    .write
+                    .try_borrow_mut()
+                    .map_err(serde::ser::Error::custom)?;
+                return write(field);
+            }
+
             let mut values = Map::new();
             values.insert(String::from(variant), value.serialize(self)?);
             Ok(Value::Object(values))
